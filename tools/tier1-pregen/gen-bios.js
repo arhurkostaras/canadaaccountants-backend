@@ -116,7 +116,7 @@ async function persist(pool, file) {
         // id:null skips generateBio's Layer-2 DB gate (it uses the INTERNAL Railway host, which
         // fails from a local run). The selection above already excludes gated rows via INDEXABLE_SQL.
         const input = { id: null, is_misclassified: false, first_name: fullName, last_name: '', firm_name: p.firm_name, city: loc.city, province: loc.province, designation: p.designation };
-        let bio = await generateBio(input, 'accountants');
+        let bio = await generateBio(input, 'accountants', { factual: true });
         bio = cleanBio(bio);
         bio = stripHeader(bio, fullName);
         if (!bio || bio.includes(FALLBACK) || bio.trim().length < 60) { skip++; return; }
@@ -128,6 +128,19 @@ async function persist(pool, file) {
   results.sort((a, b) => a.id - b.id);
   fs.writeFileSync(out, JSON.stringify({ generated_at: new Date().toISOString(), count: results.length, bios: results }, null, 2));
   console.log(`DONE (no DB writes): generated=${results.length} | skipped(gen-failed/short)=${skip} | fail=${fail} | file=${out}`);
+  // Machine residual check over the WHOLE batch (supplements, never replaces, the human read).
+  const checks = {
+    gendered_pronoun: /\b(he|she|his|her|him|hers|himself|herself)\b/i,
+    praise_word: /\b(elite|trusted|leading|valuable|renowned|dedicated|committed|passionate|highest standards|established presence|strategic|comprehensive)\b/i,
+    wrong_cpa_expansion: /certified professional accountant/i,
+    markdown_or_header: /^(#|\*\*)|\n#/
+  };
+  const flagged = {};
+  for (const k of Object.keys(checks)) flagged[k] = results.filter(r => checks[k].test(r.bio)).map(r => r.id);
+  console.log('\nResidual check across all generated bios:');
+  for (const k of Object.keys(flagged)) console.log(`  ${k}: ${flagged[k].length} of ${results.length}${flagged[k].length ? ' (ids: ' + flagged[k].slice(0, 15).join(',') + (flagged[k].length > 15 ? ',...' : '') + ')' : ''}`);
+  fs.writeFileSync(out.replace(/\.json$/, '') + '.residuals.json', JSON.stringify(flagged, null, 2));
+
   console.log('\n===== 10 RANDOM SAMPLES (human spot-check before --persist-from) =====');
   sampleRandom(results, 10).forEach((x, k) => {
     console.log(`\n--- ${k + 1}. id=${x.id} | ${x.name} | ${x.designation} | ${x.firm} | ${x.city}, ${x.province}`);

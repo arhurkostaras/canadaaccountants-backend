@@ -38,6 +38,7 @@ const optVal = (name, dflt) => { const i = argv.indexOf(name); return i !== -1 &
 const WRITE = flag('--write');
 const ADMIT_NEW = flag('--admit-new');
 const ADMIT_LIMIT = parseInt(optVal('--admit-limit', '0'), 10) || 0;
+const ADMIT_IDS_FILE = optVal('--admit-ids-file', '');
 const INCLUDE_CLAIMED = flag('--include-claimed');
 const OUT = optVal('--out', process.env.TIER1_OUT || '/Users/arthurkostaras/projects/canadaaccountants');
 const PER_SITEMAP = 45000; // under Google's 50K cap
@@ -144,7 +145,16 @@ function writeSitemaps(staticIds, spaIds) {
   const existingSet = new Set(existing);
 
   const refresh = existing.filter(id => indexable.has(id));
-  const admitAll = rows.map(r => r.id).filter(id => !existingSet.has(id));
+  let admitAll = rows.map(r => r.id).filter(id => !existingSet.has(id));
+  // --admit-ids-file <json|txt>: admit ONLY these ids (e.g. a spot-checked gen-bios batch, whose
+  // JSON has a "bios" array of {id}). Ids not indexable or already static are ignored.
+  if (ADMIT_IDS_FILE) {
+    const raw = fs.readFileSync(ADMIT_IDS_FILE, 'utf8');
+    const ids = ADMIT_IDS_FILE.endsWith('.json') ? JSON.parse(raw).bios.map(b => b.id) : raw.split(/\s+/).filter(Boolean).map(Number);
+    const allow = new Set(ids);
+    admitAll = admitAll.filter(id => allow.has(id));
+    console.log(`  admit restricted to ${ADMIT_IDS_FILE}: ${ids.length} ids listed, ${admitAll.length} indexable and not yet static`);
+  }
   const admit = ADMIT_LIMIT > 0 ? admitAll.slice(0, ADMIT_LIMIT) : admitAll;
   const prune = existing.filter(id => !indexable.has(id));
 

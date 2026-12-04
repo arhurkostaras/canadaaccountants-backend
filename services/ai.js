@@ -66,7 +66,7 @@ async function callWithRetry(fn) {
  * but the gate is shipped for symmetry + defense against future
  * contamination.
  */
-async function generateBio(profile, platform = 'investing') {
+async function generateBio(profile, platform = 'investing', opts = {}) {
   // Layer 1: caller-passed flag check
   if (profile && profile.is_misclassified === true) {
     console.warn(`[generateBio] REFUSED (caller-flag): id=${profile.id} reason=${profile.misclassified_reason || 'unspecified'} platform=${platform}`);
@@ -112,6 +112,50 @@ async function generateBio(profile, platform = 'investing') {
   const _firmGuidance = _inHouse
     ? `\n\nIMPORTANT: "${profile.firm_name}" is where this person works in an in-house accounting/finance role, NOT a public accounting practice. Do NOT imply they run a general or public practice, "serve clients," or take on client engagements. Describe their in-house accounting work and professional credentials.`
     : '';
+  // Factual mode (opts.factual, used by tools/tier1-pregen/gen-bios.js for unclaimed directory
+  // pages): the 2026-12-04 spot-check of the warm prompt found guessed pronouns in 7 of 10
+  // samples, unsupported praise ("elite", "trusted resource", "established presence") in 6 of 10,
+  // and one mis-expanded designation. This prompt states only the record and never a pronoun.
+  if (opts.factual) {
+    const facts = [
+      `Name: ${profile.first_name} ${profile.last_name}`.trim(),
+      `Designation: ${profile.designation || 'N/A'}`,
+      `Organization: ${profile.firm_name || 'N/A'}`,
+      `City: ${profile.city || 'N/A'}`,
+      `Province: ${profile.province || 'N/A'}`,
+      profile.specializations ? `Practice areas: ${profile.specializations}` : null,
+      `Role type: ${_inHouse ? 'in-house accounting/finance role at this organization (not a public accounting practice)' : 'public accounting practice'}`
+    ].filter(Boolean).join('\n');
+    const factualPrompt = `Write a short factual directory summary (2 short paragraphs, 80 to 120 words) for a Canadian ${p.title} listed on CanadaAccountants.app.
+
+Rules:
+- Refer to the person only by full name or surname. Never use he, she, his, her, him, they, them or their for the person.
+- Use only the facts in the record below. Do not add services, industries, clients, skills, years of experience, achievements or reputation.
+- No praise or marketing words (for example: elite, trusted, leading, valuable, renowned, dedicated, committed, passionate, highest standards, established presence, strategic, comprehensive).
+- Designations: CPA = Chartered Professional Accountant; CA = Chartered Accountant; CMA = Certified Management Accountant; CGA = Certified General Accountant. CA, CMA and CGA are legacy designations unified under CPA in 2012-2014.
+- Paragraph 1: who the person is, the designation, the organization and the location. If the role type is in-house, describe an in-house accounting or finance role; do not say they serve clients.
+- Paragraph 2: a neutral, general explanation of what the person's designation means in Canada (no claims about the person beyond the record).
+- No headings, titles, bullet points or markdown. Start directly with the person's name.
+
+Record:
+${facts}
+
+Write the summary now:`;
+    try {
+      const message = await callWithRetry(() =>
+        client.messages.create({
+          model: 'claude-haiku-4-5-20251001',
+          max_tokens: 300,
+          messages: [{ role: 'user', content: factualPrompt }]
+        })
+      );
+      return message.content[0].text.trim();
+    } catch (err) {
+      console.error(`[generateBio] factual bio failed: ${err.message}`);
+      return null;
+    }
+  }
+
   const prompt = `Write a professional 2-paragraph bio for a Canadian ${p.title}. Use the following details. Do NOT fabricate information not provided. Write in third person. Keep it under 150 words. Professional but warm tone.
 
 Name: ${profile.first_name} ${profile.last_name}
