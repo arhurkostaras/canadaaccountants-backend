@@ -189,6 +189,97 @@ async function openDispute(pool, input) {
   }
 }
 
+// Write the profile_suppressions row that makes a removal permanent.
+//
+// Why this lives inside resolveDispute's transaction: setting removed_at only
+// hides the row. The BEFORE INSERT guard that stops the weekly registry sync
+// re-creating the person reads profile_suppressions and nothing else, so a
+// resolve that does not write here leaves the profile re-importable: the
+// gap found on LAW 2026-09-16 and on ACC 2026-12-07 (dispute D-2 resolved
+// as removed with no suppression row written).
+//
+// Keys are computed by the SQL functions ps_name_key() / ps_province_code()
+// rather than mirrored in JS, so they agree with ps_find_suppression() and the
+// trigger by construction. ON CONFLICT merges into an existing row, so this
+// is idempotent and safe if the person was already suppressed by hand.
+//
+// Portability: INV runs a copy of this module without any suppression
+// migration (no profile_suppressions, no ps_* functions). The whole attempt
+// therefore runs inside a SAVEPOINT. Undefined table (42P01) / function (42883) means
+// "this platform has no suppression list": roll back only the savepoint and
+// leave the resolve committed exactly as it behaves today. Undefined COLUMN
+// (42703) is different: the list exists but this query names a column the
+// table lacks (schema drift, or a platform whose registry-id column is not
+// permit_number). That is reported as its own reason so it cannot masquerade as
+// "no list" (BACKPRESSURE_LEDGER BP-012: a non-fatal catch hiding "column
+// does not exist" is the exact failure class this guards against).
+const SUPPRESSION_ABSENT = new Set(['42P01', '42883']);
+const SUPPRESSION_COLUMN_MISSING = '42703';
+
+async function suppressRemoval(client, { profileId, disputeId, requestedAt, resolvedBy }) {
+  await client.query('SAVEPOINT ps_suppress');
+  try {
+    const r = await client.query(
+      `WITH src AS (
+         SELECT p.id,
+                p.first_name,
+                p.last_name,
+                COALESCE(
+                  NULLIF(ps_name_key(COALESCE(p.first_name, '') || COALESCE(p.last_name, '')), ''),
+                  ps_name_key(COALESCE(p.full_name, ''))
+                ) AS k,
+                COALESCE(
+                  NULLIF(ps_name_key(COALESCE(p.last_name, '') || COALESCE(p.first_name, '')), ''),
+                  ps_name_key(COALESCE(p.full_name, ''))
+                ) AS k_rev,
+                ps_province_code(p.province) AS pc,
+                NULLIF(btrim(COALESCE(p.permit_number, '')), '') AS rid,
+                ARRAY(
+                  SELECT DISTINCT lower(btrim(e))
+                    FROM unnest(ARRAY[p.email, p.enriched_email]) AS e
+                   WHERE btrim(COALESCE(e, '')) <> ''
+                ) AS mails
+           FROM ${PLATFORM.table} p
+          WHERE p.id = $2
+       )
+       INSERT INTO profile_suppressions
+         (subject_ref, removed_profile_id, removed_profile_ids, registry_id,
+          first_name, last_name, name_key, name_key_rev, province_code, emails,
+          reason, request_source, requested_at, removed_at, notes)
+       SELECT $1, src.id, ARRAY[src.id], src.rid,
+              src.first_name, src.last_name, src.k, src.k_rev, src.pc, src.mails,
+              'removal_request', 'dispute', $3, NOW(), $4
+         FROM src
+        WHERE src.k <> ''
+       ON CONFLICT (name_key, COALESCE(province_code, '**')) DO UPDATE
+          SET emails              = (SELECT ARRAY(SELECT DISTINCT unnest(profile_suppressions.emails || EXCLUDED.emails))),
+              removed_profile_id  = COALESCE(profile_suppressions.removed_profile_id, EXCLUDED.removed_profile_id),
+              removed_profile_ids = (SELECT ARRAY(SELECT DISTINCT unnest(profile_suppressions.removed_profile_ids || EXCLUDED.removed_profile_ids))),
+              registry_id         = COALESCE(profile_suppressions.registry_id, EXCLUDED.registry_id),
+              removed_at          = COALESCE(profile_suppressions.removed_at, EXCLUDED.removed_at)
+       RETURNING id, (xmax = 0) AS inserted`,
+      [`dispute/D-${disputeId}`, profileId, requestedAt || new Date(),
+       `Auto-suppressed when dispute D-${disputeId} was resolved as removed${resolvedBy ? ` by ${String(resolvedBy).slice(0, 120)}` : ''}.`]
+    );
+    await client.query('RELEASE SAVEPOINT ps_suppress');
+    if (r.rows.length === 0) {
+      // Either the profile row is already hard-deleted (nothing to read a name
+      // from) or it carries no usable name. Neither can be fixed here: the row
+      // has to be suppressed by hand with an INSERT per migrations/007.
+      return { ok: false, reason: 'no_source_row' };
+    }
+    return { ok: true, id: r.rows[0].id, created: r.rows[0].inserted === true };
+  } catch (e) {
+    await client.query('ROLLBACK TO SAVEPOINT ps_suppress');
+    await client.query('RELEASE SAVEPOINT ps_suppress');
+    if (SUPPRESSION_ABSENT.has(e.code)) return { ok: false, reason: 'no_suppression_list' };
+    if (e.code === SUPPRESSION_COLUMN_MISSING) {
+      return { ok: false, reason: 'column_missing', detail: String(e.message || '').slice(0, 200) };
+    }
+    throw e;
+  }
+}
+
 // Resolve one dispute and apply its effect to the profile.
 //   removed   -> removed_at set (kept if already set), hidden permanently
 //   corrected -> visible again (removed_at cleared)
@@ -218,12 +309,21 @@ async function resolveDispute(pool, { disputeId, resolution, resolvedBy }) {
     const otherOpen = others.rows[0].n;
 
     let profile;
+    let suppression = null;
     if (resolution === 'removed') {
       profile = await client.query(
         `UPDATE ${PLATFORM.table} SET removed_at = COALESCE(removed_at, NOW()), dispute_pending = $2
           WHERE id = $1 RETURNING id, dispute_pending, removed_at`,
         [profileId, otherOpen > 0]
       );
+      // Same transaction as the hide: a removal that commits without its
+      // suppression row is the bug this closes.
+      suppression = await suppressRemoval(client, {
+        profileId,
+        disputeId: id,
+        requestedAt: found.rows[0].created_at,
+        resolvedBy,
+      });
     } else {
       profile = await client.query(
         `UPDATE ${PLATFORM.table} SET removed_at = NULL, dispute_pending = $2
@@ -236,6 +336,7 @@ async function resolveDispute(pool, { disputeId, resolution, resolvedBy }) {
       dispute: upd.rows[0],
       profile: profile.rows[0] || null,   // null if the row was hard-deleted in the meantime
       other_open: otherOpen,
+      suppression,          // null unless resolution === 'removed'
       visible: !!(profile.rows[0] && !hiddenReason(profile.rows[0])),
     };
   } catch (e) {

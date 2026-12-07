@@ -138,7 +138,18 @@ function createProfileDisputeRoutes({ getPool, sendEmail, adminAuth = [], logger
     const actor = req.user ? String(req.user.email || req.user.id || 'admin') : 'admin';
     try {
       const result = await disputes.resolveDispute(getPool(), { disputeId: req.params.id, resolution: body.resolution, resolvedBy: actor });
-      logger.warn(`[ProfileDispute] RESOLVED D-${req.params.id} resolution=${body.resolution} profile=${result.dispute.profile_id} visible=${result.visible} other_open=${result.other_open} by=${actor}`);
+      const sup = result.suppression
+        ? (result.suppression.ok
+            ? ` suppression=${result.suppression.id}${result.suppression.created ? '' : ' (merged)'}`
+            : ` suppression=NONE(${result.suppression.reason})`)
+        : '';
+      logger.warn(`[ProfileDispute] RESOLVED D-${req.params.id} resolution=${body.resolution} profile=${result.dispute.profile_id} visible=${result.visible} other_open=${result.other_open} by=${actor}${sup}`);
+      // A removal that could not be suppressed is re-importable by the registry
+      // scrapers. Loud, because the resolve itself still succeeded.
+      if (result.suppression && !result.suppression.ok) {
+        const detail = result.suppression.detail ? ` [${result.suppression.detail}]` : '';
+        logger.error(`[ProfileDispute] D-${req.params.id} resolved as removed but NO suppression row was written (${result.suppression.reason}${detail}): profile ${result.dispute.profile_id} can be re-imported. Suppress it by hand per migrations/007.${result.suppression.reason === 'column_missing' ? ' The suppression list exists but the query names a column this table lacks: fix the schema drift, do not treat this as "no list".' : ''}`);
+      }
       res.json({ ok: true, ...result });
     } catch (e) {
       const status = STATUS_BY_CODE[e.code] || 500;
