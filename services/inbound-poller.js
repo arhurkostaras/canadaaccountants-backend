@@ -329,7 +329,7 @@ async function _maybeAlert(pool, errorMessage) {
     const resend = new Resend(process.env.RESEND_API_KEY);
     await resend.emails.send({
       from: process.env.FROM_EMAIL || 'noreply@canadaaccountants.app',
-      to: 'arthur@negotiateandwin.com',
+      to: process.env.ADMIN_EMAIL || 'arthur@negotiateandwin.com',
       subject: '[INBOUND-POLLER] 3 consecutive failures',
       text: `The inbound mail polling cron has failed 3 times in a row.\n\nLatest error: ${errorMessage}\n\nCheck /api/admin/inbound-health for current state. Polling will keep retrying every 5 minutes; alerts will not repeat until consecutive_failures resets to 0.`
     });

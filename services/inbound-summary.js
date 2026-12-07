@@ -166,7 +166,7 @@ async function sendSummary({ pool, slot }) {
   try {
     await resend.emails.send({
       from: process.env.FROM_EMAIL || 'noreply@canadaaccountants.app',
-      to: 'arthur@negotiateandwin.com',
+      to: process.env.ADMIN_EMAIL || 'arthur@negotiateandwin.com',
       subject,
       text: body
     });

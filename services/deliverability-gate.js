@@ -83,7 +83,7 @@ async function _sendAlert(reason, metrics) {
     const fromEmail = process.env.FROM_EMAIL || 'noreply@canadaaccountants.app';
     await resend.emails.send({
       from: fromEmail,
-      to: 'arthur@negotiateandwin.com',
+      to: process.env.ADMIN_EMAIL || 'arthur@negotiateandwin.com',
       subject: `[DELIVERABILITY-PAUSE] ${PLATFORM.toUpperCase()} ${reason}`,
       text: `Deliverability gate triggered on ${PLATFORM.toUpperCase()}.
 

@@ -17,7 +17,7 @@
 const { sendEmail } = require('./email');
 const inboundSummary = require('./inbound-summary');
 
-const ADMIN_EMAIL = 'arthur@negotiateandwin.com';
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'arthur@negotiateandwin.com';
 const TZ = 'America/Toronto';
 
 // Removal / correction language. Whole-word, case-insensitive. English plus the
