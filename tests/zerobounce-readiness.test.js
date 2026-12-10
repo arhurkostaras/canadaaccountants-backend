@@ -31,9 +31,18 @@ test('readiness script prints counts and credits from a stub database', () => {
       async end() {}
     }
     module.exports = { Pool };`);
-  const env = { ...process.env, NODE_PATH: dir, DATABASE_URL: 'postgres://stub/stub' };
+  // Point require('pg') at the stub even when the real pg is installed.
+  const hook = path.join(dir, 'hook.js');
+  fs.writeFileSync(hook, `
+    const Module = require('module');
+    const orig = Module._resolveFilename;
+    Module._resolveFilename = function (req, ...rest) {
+      if (req === 'pg') return ${JSON.stringify(path.join(dir, 'pg', 'index.js'))};
+      return orig.call(this, req, ...rest);
+    };`);
+  const env = { ...process.env, DATABASE_URL: 'postgres://stub/stub' };
   delete env.ZEROBOUNCE_API_KEY; delete env.DATABASE_PUBLIC_URL; delete env.ZB_READINESS_DB_URL;
-  const r = spawnSync(process.execPath, [SCRIPT], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--require', hook, SCRIPT], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' });
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /ZEROBOUNCE_API_KEY is not set/);
   assert.match(r.stdout, /could be enrolled: 1,200/);
