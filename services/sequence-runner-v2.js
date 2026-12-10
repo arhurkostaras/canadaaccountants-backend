@@ -11,15 +11,16 @@
 //   - sends only to the published directory address, never an enrichment guess
 //   - one-click List-Unsubscribe headers and an unsubscribe link in the footer
 //   - stops on removed or disputed profiles
+//   - the launch gate runs first: with V2_RUNNER_LAUNCH_READY unset the runner
+//     closes, advances or reschedules nothing
+//   - never sends to a shared or role inbox, to an address already written to
+//     for another listing, or to an address that has not passed ZeroBounce
 //   - V2_RUNNER_SEQUENCE=supply_v3_3touch selects the three-touch schedule
 //     (days 0, 7, 21); unset keeps the original v2 schedule
 //
-// Not yet wired to a cron — Touch 1 launch waits on:
-//   - templates loaded into email_template
-//   - CASL footer wired (Section 4.9)
-//   - deliverability gate (Section 4.5)
-//   - source verification (Section 4.6) sign-off
-// Once those land, wire `runOnce` on a 5-min cron.
+// Scheduling: server.js runs `runOnce` every 5 minutes. Nothing is sent, and
+// no enrollment is touched, unless V2_RUNNER_LAUNCH_READY=true and the
+// deliverability gate has not paused the platform.
 
 const { sendEmail } = require('./email');
 const foundingCohort = require('./founding-cohort');
@@ -337,7 +338,64 @@ async function _completeWithReason(pool, enrollment, reason) {
   );
 }
 
+// Local parts that belong to a firm's shared or role inbox, not a person.
+const SHARED_INBOX_LOCAL_PARTS = new Set([
+  'info', 'information', 'admin', 'administration', 'office', 'contact', 'contactus',
+  'reception', 'frontdesk', 'hello', 'hi', 'mail', 'email', 'general', 'enquiries',
+  'enquiry', 'inquiries', 'inquiry', 'support', 'help', 'sales', 'accounts',
+  'accounting', 'billing', 'invoices', 'team', 'staff', 'careers', 'jobs', 'hr',
+  'recruiting', 'noreply', 'no-reply', 'donotreply', 'webmaster', 'marketing',
+  'media', 'press', 'service', 'services', 'clientservices', 'intake', 'firm',
+  'law', 'legal', 'tax', 'cpa', 'advisors', 'invest', 'investments', 'mergers',
+  'deals', 'partners', 'main', 'mailbox'
+]);
+
+function _isSharedInbox(email) {
+  const local = String(email || '').toLowerCase().trim().split('@')[0] || '';
+  const base = local.replace(/[0-9]+$/, '');
+  return SHARED_INBOX_LOCAL_PARTS.has(local) || SHARED_INBOX_LOCAL_PARTS.has(base);
+}
+
+async function _addressUsedByAnotherRecipient(pool, email, recipientId) {
+  try {
+    const r = await pool.query(
+      `SELECT 1 FROM outreach_emails
+       WHERE LOWER(recipient_email) = $1 AND recipient_id IS DISTINCT FROM $2
+       LIMIT 1`,
+      [String(email || '').toLowerCase().trim(), recipientId]
+    );
+    return r.rows.length > 0;
+  } catch (_) {
+    return false; // outreach_emails may not exist; the per-recipient checks still apply
+  }
+}
+
+async function _validationStatus(pool, email) {
+  try {
+    const r = await pool.query(
+      `SELECT status FROM email_validations WHERE LOWER(email) = $1 LIMIT 1`,
+      [String(email || '').toLowerCase().trim()]
+    );
+    return r.rows[0] ? String(r.rows[0].status || 'unknown').toLowerCase() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function _deferOneDay(pool, enrollment) {
+  await pool.query(
+    `UPDATE v2_supply_enrollments SET next_send_at = NOW() + INTERVAL '1 day' WHERE id = $1`,
+    [enrollment.id]
+  );
+}
+
 async function processOne(pool, enrollment) {
+  // Launch gate first. While V2_RUNNER_LAUNCH_READY is not 'true' the runner
+  // changes nothing: no enrollment is closed, advanced or rescheduled, so
+  // deploying this code with sending off leaves the queue exactly as it is.
+  if (!_isReadyToLaunch()) {
+    return { decision: 'gate_blocked', reason: 'V2_RUNNER_LAUNCH_READY!=true' };
+  }
   const stopReason = await _checkStopConditions(pool, enrollment.recipient_email, enrollment.recipient_id);
   if (stopReason) {
     await _completeWithReason(pool, enrollment, stopReason);
@@ -368,9 +426,28 @@ async function processOne(pool, enrollment) {
       return { decision: 'stopped', reason: stop2 };
     }
   }
-  if (!_isReadyToLaunch()) {
-    // Launch gate: do not send unless V2_RUNNER_LAUNCH_READY=true.
-    return { decision: 'gate_blocked', reason: 'V2_RUNNER_LAUNCH_READY!=true' };
+  // Shared or role inboxes (info@, office@ ...) reach a whole firm, not the
+  // person listed, and several listings can share one. Never send to them.
+  if (_isSharedInbox(sendTo)) {
+    await _completeWithReason(pool, enrollment, 'shared_inbox');
+    return { decision: 'stopped', reason: 'shared_inbox' };
+  }
+  // One address, one person: if this address has already been written to
+  // for a different listing, stop rather than send a second copy.
+  if (await _addressUsedByAnotherRecipient(pool, sendTo, enrollment.recipient_id)) {
+    await _completeWithReason(pool, enrollment, 'duplicate_address');
+    return { decision: 'stopped', reason: 'duplicate_address' };
+  }
+  // The published address must have passed ZeroBounce. Known-bad results
+  // close the enrollment; an address not yet validated waits a day.
+  const validation = await _validationStatus(pool, sendTo);
+  if (validation && validation !== 'valid') {
+    await _completeWithReason(pool, enrollment, `email_validation_${validation}`);
+    return { decision: 'stopped', reason: `email_validation_${validation}` };
+  }
+  if (!validation) {
+    await _deferOneDay(pool, enrollment);
+    return { decision: 'awaiting_validation', reason: 'published_email_not_validated' };
   }
   let resendId;
   try {
@@ -484,7 +561,7 @@ async function enrollCohort(pool, recipientIds) {
 
 module.exports = {
   // Exposed for tests only.
-  _internals: { _appendCASLFooter, _checkStopConditions, RECIPIENT_EMAIL_COLS, V2_SEQUENCE_NAME, V3_SEQUENCE_NAME },
+  _internals: { _appendCASLFooter, _checkStopConditions, _isSharedInbox, RECIPIENT_EMAIL_COLS, V2_SEQUENCE_NAME, V3_SEQUENCE_NAME },
   PLATFORM,
   SEQUENCE_NAME,
   SEQUENCE_STEPS,

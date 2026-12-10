@@ -36,14 +36,17 @@ function loadRunner(env = {}) {
 }
 
 // A fake pool that answers the runner's queries by their text.
-function fakePool(recipient, { removed = false } = {}) {
+function fakePool(recipient, { removed = false, validation = 'valid', usedByOther = false } = {}) {
   const updates = [];
   return {
     updates,
     async query(sql, params) {
       if (/FROM (outreach_unsubscribes|unsubscribes)\b/.test(sql)) return { rows: [] };
       if (/FROM inbound_messages/.test(sql)) return { rows: [] };
+      if (/FROM outreach_emails/.test(sql) && /IS DISTINCT FROM/.test(sql)) return { rows: usedByOther ? [{ '?column?': 1 }] : [] };
       if (/FROM outreach_emails/.test(sql) && /SELECT 1/.test(sql)) return { rows: [] };
+      if (/FROM email_validations/.test(sql)) return { rows: validation ? [{ status: validation }] : [] };
+      if (/SELECT is_suppressed/.test(sql)) return { rows: [{ is_suppressed: removed }] };
       if (/SELECT (claim_status|is_claimed) FROM/.test(sql)) return { rows: [{}] };
       if (/SELECT removed_at, dispute_pending/.test(sql)) return { rows: [removed ? { removed_at: new Date(), dispute_pending: false } : { removed_at: null, dispute_pending: false }] };
       if (/SELECT p\.\*/.test(sql)) {
@@ -110,13 +113,13 @@ test('a contact with only an enrichment address is stopped, not sent', async () 
   assert.ok(pool.updates.some(u => u.params.includes('no_published_email')), 'enrollment closed with the reason');
 });
 
-test('a removed or disputed profile is stopped', async () => {
+test('a removed, disputed or suppressed profile is stopped', async () => {
   const runner = loadRunner(); process.env.V2_RUNNER_LAUNCH_READY = 'true';
   loadRunner._cols = runner._internals.RECIPIENT_EMAIL_COLS;
   sent.length = 0;
   const out = await runner.processOne(fakePool(recipientRow(), { removed: true }), enrollment('pro@published.example'));
   assert.strictEqual(out.decision, 'stopped');
-  assert.strictEqual(out.reason, 'profile_removed_or_disputed');
+  assert.strictEqual(out.reason, PLATFORM === 'cbe' ? 'profile_suppressed' : 'profile_removed_or_disputed');
   assert.strictEqual(sent.length, 0);
 });
 
@@ -146,4 +149,70 @@ test('a banker with no source page on file is stopped (CBE only)', { skip: PLATF
   assert.strictEqual(out.decision, 'stopped');
   assert.strictEqual(out.reason, 'no_consent_source_url');
   assert.strictEqual(sent.length, 0);
+});
+
+test('with sending off, a contact with no published address is left untouched', async () => {
+  const runner = loadRunner();
+  loadRunner._cols = runner._internals.RECIPIENT_EMAIL_COLS;
+  delete process.env.V2_RUNNER_LAUNCH_READY;
+  sent.length = 0;
+  const pool = fakePool(recipientRow({ email: null, consent_source_url: null }), { removed: true });
+  const out = await runner.processOne(pool, enrollment('guess@apollo.example'));
+  assert.strictEqual(out.decision, 'gate_blocked');
+  assert.strictEqual(pool.updates.length, 0, 'no enrollment closed, advanced or rescheduled');
+  assert.strictEqual(sent.length, 0);
+});
+
+test('shared and role inboxes are recognised', () => {
+  const { _isSharedInbox } = loadRunner()._internals;
+  for (const e of ['info@firm.example', 'Office@firm.example', 'reception2@firm.example', 'admin@x.example']) assert.ok(_isSharedInbox(e), e);
+  for (const e of ['dana.lee@firm.example', 'dlee@firm.example', 'infosec.dana@firm.example']) assert.ok(!_isSharedInbox(e), e);
+});
+
+test('a shared inbox is stopped, not sent', async () => {
+  const runner = loadRunner(); process.env.V2_RUNNER_LAUNCH_READY = 'true';
+  loadRunner._cols = runner._internals.RECIPIENT_EMAIL_COLS;
+  sent.length = 0;
+  const out = await runner.processOne(fakePool(recipientRow({ email: 'info@firm.example' })), enrollment('info@firm.example'));
+  assert.strictEqual(out.reason, 'shared_inbox');
+  assert.strictEqual(sent.length, 0);
+});
+
+test('an address already written to for another listing is stopped', async () => {
+  const runner = loadRunner(); process.env.V2_RUNNER_LAUNCH_READY = 'true';
+  loadRunner._cols = runner._internals.RECIPIENT_EMAIL_COLS;
+  sent.length = 0;
+  const out = await runner.processOne(fakePool(recipientRow(), { usedByOther: true }), enrollment('pro@published.example'));
+  assert.strictEqual(out.reason, 'duplicate_address');
+  assert.strictEqual(sent.length, 0);
+});
+
+test('an address that failed ZeroBounce is closed; one not yet checked waits a day', async () => {
+  const runner = loadRunner(); process.env.V2_RUNNER_LAUNCH_READY = 'true';
+  loadRunner._cols = runner._internals.RECIPIENT_EMAIL_COLS;
+  sent.length = 0;
+  const bad = await runner.processOne(fakePool(recipientRow(), { validation: 'invalid' }), enrollment('pro@published.example'));
+  assert.strictEqual(bad.reason, 'email_validation_invalid');
+  const pool = fakePool(recipientRow(), { validation: null });
+  const wait = await runner.processOne(pool, enrollment('pro@published.example'));
+  assert.strictEqual(wait.decision, 'awaiting_validation');
+  assert.ok(pool.updates.some(u => /INTERVAL '1 day'/.test(u.sql)), 'next_send_at pushed back a day');
+  assert.strictEqual(sent.length, 0);
+});
+
+test('CBE footer gives a way to correct or remove the listing', { skip: PLATFORM !== 'cbe' }, () => {
+  const f = loadRunner()._internals._appendCASLFooter('Body', '<p>Body</p>', 'https://backend.example.test/api/u/x/y');
+  assert.match(f.text, /correct or remove your listing, email info@canadabusinessexits\.app/);
+  assert.match(f.html, /mailto:info@canadabusinessexits\.app/);
+});
+
+test('the cohort script enrolls on the ZeroBounce-valid published address and the active sequence', () => {
+  const src = require('fs').readFileSync(path.join(__dirname, '..', 'scripts', 'enroll-cohort.js'), 'utf8');
+  const sql = src.slice(src.indexOf('const sql = `'), src.indexOf('SELECT * FROM ranked'));
+  assert.ok(!/enriched_email/.test(sql), 'no enrichment address in the selection');
+  assert.match(sql, /DISTINCT ON \(LOWER\(p\.email\)\)/);
+  assert.match(sql, /v\.status = 'valid'/);
+  assert.match(sql, /SHARED_INBOX_REGEX/);
+  assert.match(src, /V3_SEQUENCE_NAME = 'supply_v3_3touch'/);
+  assert.match(src, /process\.env\.V2_RUNNER_SEQUENCE/);
 });
