@@ -7,6 +7,13 @@
 //
 // LAW: 7 touches at Day 0, 7, 14, 21, 28, 42, 56 (skip 35 per Section 2.1).
 //
+// Restart-readiness changes (Dec 2026, review branch):
+//   - sends only to the published directory address, never an enrichment guess
+//   - one-click List-Unsubscribe headers and an unsubscribe link in the footer
+//   - stops on removed or disputed profiles
+//   - V2_RUNNER_SEQUENCE=supply_v3_3touch selects the three-touch schedule
+//     (days 0, 7, 21); unset keeps the original v2 schedule
+//
 // Not yet wired to a cron — Touch 1 launch waits on:
 //   - templates loaded into email_template
 //   - CASL footer wired (Section 4.9)
@@ -21,14 +28,22 @@ const profileTags = require('./profile-tags');
 const renderEngine = require('./render-engine');
 
 const PLATFORM = 'acc';
-const SEQUENCE_NAME = 'supply_v2_7touch';
+const V2_SEQUENCE_NAME = 'supply_v2_7touch';
+const V3_SEQUENCE_NAME = 'supply_v3_3touch';
+// Unset (the default) keeps the original v2 schedule, so this branch changes
+// nothing about which emails go out until V2_RUNNER_SEQUENCE is set.
+const SEQUENCE_NAME = process.env.V2_RUNNER_SEQUENCE === V3_SEQUENCE_NAME ? V3_SEQUENCE_NAME : V2_SEQUENCE_NAME;
 const RECIPIENT_TABLE = 'scraped_cpas';
-const RECIPIENT_EMAIL_COLS = ['enriched_email', 'email'];
+// Published-address rule (CASL implied consent, s.10(9)(b)): send only to the
+// address the professional published in the directory (`email`), never to an
+// enrichment guess (`enriched_email`). inbound-classifier.js still matches
+// replies from both columns, so replies and unsubscribes keep being honoured.
+const RECIPIENT_EMAIL_COLS = ['email'];
 const UNSUBSCRIBE_TABLE = 'outreach_unsubscribes';
 
 // Section 2.1: Day offsets 0, 7, 14, 21, 28, 42, 56 (skip 35).
 // step_number is 1-indexed touch number (Touch 1 = step 1).
-const SEQUENCE_STEPS = [
+const V2_STEPS = [
   { step: 1, delay_days: 0,  touch_label: 'Touch 1' },
   { step: 2, delay_days: 7,  touch_label: 'Touch 2' },
   { step: 3, delay_days: 14, touch_label: 'Touch 3' },
@@ -37,6 +52,15 @@ const SEQUENCE_STEPS = [
   { step: 6, delay_days: 42, touch_label: 'Touch 6' },
   { step: 7, delay_days: 56, touch_label: 'Touch 7' }
 ];
+
+// supply_v3_3touch (templates/supply_v3_3touch.json in the ACC repo): days 0, 7, 21.
+const V3_STEPS = [
+  { step: 1, delay_days: 0,  touch_label: 'Touch 1' },
+  { step: 2, delay_days: 7,  touch_label: 'Touch 2' },
+  { step: 3, delay_days: 21, touch_label: 'Touch 3' }
+];
+
+const SEQUENCE_STEPS = SEQUENCE_NAME === V3_SEQUENCE_NAME ? V3_STEPS : V2_STEPS;
 
 // Section 8.1 launch checklist gates — runner refuses to send while any are open.
 function _isReadyToLaunch() {
@@ -83,11 +107,24 @@ async function _checkStopConditions(pool, recipientEmail, recipientId) {
     if (c.rows[0]?.claim_status === 'claimed') return 'claimed';
   } catch (_) { /* claim_status may not exist on all backends; non-fatal */ }
 
+  // Removed or disputed profile: never keep writing to someone who asked to be
+  // taken down or has an open correction request.
+  try {
+    const d = await pool.query(
+      `SELECT removed_at, dispute_pending FROM ${RECIPIENT_TABLE} WHERE id = $1 LIMIT 1`,
+      [recipientId]
+    );
+    const row = d.rows[0];
+    if (row && (row.removed_at || row.dispute_pending === true)) return 'profile_removed_or_disputed';
+  } catch (_) { /* columns may not exist on every backend; non-fatal */ }
+
   return null;
 }
 
 // Touch 2 + Touch 5 conditional ship logic (Section 4.4). Returns 'default' or 'lite'.
 async function _resolveVariant(pool, stepNumber) {
+  // The Touch 2 / Touch 5 Lite logic belongs to the v2 schedule only.
+  if (SEQUENCE_NAME !== V2_SEQUENCE_NAME) return 'default';
   if (stepNumber === 2) {
     // LAW: ships full Touch 2 if friction_matches has ≥3 entries in past 7 days
     try {
@@ -131,10 +168,19 @@ async function _loadTemplate(pool, stepNumber, variant) {
   return r.rows[0] || null;
 }
 
-function _appendCASLFooter(text, html) {
-  const addr = process.env.CASL_PHYSICAL_ADDRESS || '1012-728 Yates Street, Victoria, BC, Canada';
-  const footer = `\n\n---\nYou are receiving this because your business contact information is publicly listed in CPA Canada provincial directories. To unsubscribe: reply with the word "unsubscribe" and I will remove you within 10 business days. Sender: Arthur Kostaras, ${addr}.`;
-  const htmlFooter = `<div style="margin-top:24px;padding:16px;background:#f5f5f5;color:#777;font-size:11px;line-height:1.5;font-family:Arial,sans-serif;">You are receiving this because your business contact information is publicly listed in CPA Canada provincial directories. To unsubscribe: reply with the word "unsubscribe" and I will remove you within 10 business days. Sender: Arthur Kostaras, ${addr}.</div>`;
+function _appendCASLFooter(text, html, unsubscribeUrl) {
+  // CASL s.6(2): sender name and a valid mailing address, plus an unsubscribe
+  // mechanism honoured within 10 business days. The fallback address carries
+  // the postal code; set CASL_PHYSICAL_ADDRESS to override it.
+  const addr = process.env.CASL_PHYSICAL_ADDRESS || '1012-728 Yates Street, Victoria, BC V8W 1L4, Canada';
+  const unsubText = unsubscribeUrl
+    ? `To unsubscribe, use this link: ${unsubscribeUrl} or reply with the word "unsubscribe". Either way you will be removed within 10 business days.`
+    : `To unsubscribe: reply with the word "unsubscribe" and I will remove you within 10 business days.`;
+  const unsubHtml = unsubscribeUrl
+    ? `To unsubscribe, <a href="${unsubscribeUrl}" style="color:#777;">use this link</a> or reply with the word "unsubscribe". Either way you will be removed within 10 business days.`
+    : `To unsubscribe: reply with the word "unsubscribe" and I will remove you within 10 business days.`;
+  const footer = `\n\n---\nYou are receiving this because your business contact information is publicly listed in CPA Canada provincial directories. ${unsubText} Sender: Arthur Kostaras, ${addr}.`;
+  const htmlFooter = `<div style="margin-top:24px;padding:16px;background:#f5f5f5;color:#777;font-size:11px;line-height:1.5;font-family:Arial,sans-serif;">You are receiving this because your business contact information is publicly listed in CPA Canada provincial directories. ${unsubHtml} Sender: Arthur Kostaras, ${addr}.</div>`;
   return {
     text: (text || '') + footer,
     html: (html || '') + htmlFooter
@@ -153,6 +199,11 @@ async function renderTouch(pool, enrollment, stepNumber) {
     return { ok: false, reason: 'recipient row missing' };
   }
   const recipient = r.rows[0];
+
+  // Published-address rule: no published directory address, no send.
+  if (!recipient.resolved_email) {
+    return { ok: false, reason: 'no_published_email' };
+  }
 
   // Resolve variant for Touch 2/5 conditional ship
   const variant = await _resolveVariant(pool, stepNumber);
@@ -196,7 +247,8 @@ async function renderTouch(pool, enrollment, stepNumber) {
     throw err;
   }
 
-  const footed = _appendCASLFooter(bodyText, bodyHtml);
+  const unsubscribeUrl = unsubscribeToken.makeUrl(recipient.resolved_email);
+  const footed = _appendCASLFooter(bodyText, bodyHtml, unsubscribeUrl);
 
   return {
     ok: true,
@@ -205,6 +257,7 @@ async function renderTouch(pool, enrollment, stepNumber) {
     ab_variant: subjChoice.variant,
     text: footed.text,
     html: footed.html,
+    unsubscribe_url: unsubscribeUrl,
     variant_used: variant
   };
 }
@@ -226,13 +279,24 @@ async function _send(rendered) {
   // orphan-send fix). Throwing here causes the caller's existing catch in
   // processOne to return {decision: 'send_failed'} WITHOUT inserting an
   // outreach_emails row — preventing future orphans.
+  if (!rendered.unsubscribe_url) {
+    const err = new Error('no unsubscribe URL: refusing to send without one-click unsubscribe');
+    err.code = 'NO_UNSUBSCRIBE_URL';
+    throw err;
+  }
   const result = await sendEmail({
     from: process.env.FROM_EMAIL || 'noreply@canadaaccountants.app',
     to: rendered.recipient_email,
     replyTo: 'arthur@canadaaccountants.app',
     subject: rendered.subject,
     text: rendered.text,
-    html: rendered.html
+    html: rendered.html,
+    // RFC 8058 one-click unsubscribe (Gmail and Yahoo bulk-sender rules).
+    // POST /api/u/:e/:s already records the unsubscribe.
+    headers: {
+      'List-Unsubscribe': `<${rendered.unsubscribe_url}>`,
+      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+    }
   });
   if (!result.success) {
     const err = new Error(`Resend send failed: ${result.reason}${result.error ? ' :: ' + (typeof result.error === 'string' ? result.error : JSON.stringify(result.error)).slice(0,200) : ''}`);
@@ -282,6 +346,10 @@ async function processOne(pool, enrollment) {
   const stepNumber = enrollment.current_step + 1;
   const rendered = await renderTouch(pool, enrollment, stepNumber);
   if (!rendered.ok) {
+    if (rendered.reason === 'no_published_email' || rendered.reason === 'no_consent_source_url') {
+      await _completeWithReason(pool, enrollment, rendered.reason);
+      return { decision: 'stopped', reason: rendered.reason };
+    }
     // Orphan-tag render failures halt the enrollment to prevent infinite
     // retry loops. Template fix + manual re-open required.
     if (rendered.reason && rendered.reason.startsWith('render_orphan_tag')) {
@@ -289,6 +357,16 @@ async function processOne(pool, enrollment) {
       return { decision: 'render_orphan_halted', reason: rendered.reason };
     }
     return { decision: 'render_failed', reason: rendered.reason };
+  }
+  // Enrollments made before the published-address rule may hold an enrichment
+  // address. Run the stop checks again against the address we will send to.
+  const sendTo = (rendered.recipient_email || '').toLowerCase().trim();
+  if (sendTo !== (enrollment.recipient_email || '').toLowerCase().trim()) {
+    const stop2 = await _checkStopConditions(pool, rendered.recipient_email, enrollment.recipient_id);
+    if (stop2) {
+      await _completeWithReason(pool, enrollment, stop2);
+      return { decision: 'stopped', reason: stop2 };
+    }
   }
   if (!_isReadyToLaunch()) {
     // Launch gate: do not send unless V2_RUNNER_LAUNCH_READY=true.
@@ -340,11 +418,11 @@ async function runOnce(pool) {
   }
   const r = await pool.query(
     `SELECT * FROM v2_supply_enrollments
-     WHERE platform = $1 AND completed_at IS NULL
+     WHERE platform = $1 AND sequence_name = $2 AND completed_at IS NULL
        AND next_send_at IS NOT NULL AND next_send_at <= NOW()
      ORDER BY next_send_at ASC
      LIMIT 50`,
-    [PLATFORM]
+    [PLATFORM, SEQUENCE_NAME]
   );
   let sent = 0, gated = 0, stopped = 0, failed = 0;
   for (const enrollment of r.rows) {
@@ -405,6 +483,8 @@ async function enrollCohort(pool, recipientIds) {
 }
 
 module.exports = {
+  // Exposed for tests only.
+  _internals: { _appendCASLFooter, _checkStopConditions, RECIPIENT_EMAIL_COLS, V2_SEQUENCE_NAME, V3_SEQUENCE_NAME },
   PLATFORM,
   SEQUENCE_NAME,
   SEQUENCE_STEPS,
