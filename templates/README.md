@@ -21,13 +21,13 @@ hard-coded figures, and renders the ACC rows through the real render engine.
 
 Loading these rows sends nothing. Before any touch can go out:
 
-1. `services/sequence-runner-v2.js` on each backend is hard-coded to
-   `supply_v2_7touch` (CBE: `supply_v2_6touch`) with a 7-step schedule. It
-   needs the sequence name and a 3-step schedule (days 0, 7, 21) for
-   `supply_v3_3touch`. Loading v3 rows under the v2 name would leave touches
-   4–7 without templates.
-2. The runner is not wired to cron and refuses to send unless
-   `V2_RUNNER_LAUNCH_READY=true`.
+1. `services/sequence-runner-v2.js` on each backend runs `supply_v2_7touch`
+   (CBE: `supply_v2_6touch`) by default. Setting
+   `V2_RUNNER_SEQUENCE=supply_v3_3touch` switches it to these rows on a
+   3-step schedule (days 0, 7, 21). Load the v3 rows before setting it.
+2. The runner is on a five-minute cron but refuses to send unless
+   `V2_RUNNER_LAUNCH_READY=true`, and it stops while the deliverability gate
+   has the platform paused.
 3. ACC sits under the 2026-06-10 professional-contact moratorium. Lifting it
    requires Arthur's written decision.
 4. Calls to action point to each platform's find page (`/find-cpa`,
