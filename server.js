@@ -4033,7 +4033,17 @@ function verifyResendSignature(req, signingSecret) {
   const svixId = req.headers['svix-id'];
   const svixTimestamp = req.headers['svix-timestamp'];
   const svixSignature = req.headers['svix-signature'];
-  if (!svixId || !svixTimestamp || !svixSignature) { console.error('[Webhook] missing svix headers'); return false; }
+  if (!svixId || !svixTimestamp || !svixSignature) {
+    // The hourly WebhookHealth job (ACC backend) sends an unsigned POST on purpose to
+    // prove this guard still returns 401. It marks itself with X-Webhook-Probe, so log
+    // it as info instead of an error. The request is still rejected either way.
+    if (req.headers['x-webhook-probe'] === 'signature-guard') {
+      console.log('[Webhook] unsigned guard probe rejected (expected)');
+    } else {
+      console.error('[Webhook] missing svix headers');
+    }
+    return false;
+  }
   const tsAge = Math.abs(Math.floor(Date.now() / 1000) - parseInt(svixTimestamp, 10));
   if (tsAge > 300) { console.error(`[Webhook] timestamp out of window (${tsAge}s)`); return false; }
   const body = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
@@ -9891,7 +9901,9 @@ async function _checkBackend(backend) {
   try {
     const r = await _fetchWithTimeout(`${backend.base}/api/webhooks/resend`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      // X-Webhook-Probe only changes how the target logs the rejection (info, not
+      // error). It grants nothing: the request is unsigned and must still get 401.
+      headers: { 'Content-Type': 'application/json', 'X-Webhook-Probe': 'signature-guard' },
       body: '{}',
     });
     if (r.status === 200) {
